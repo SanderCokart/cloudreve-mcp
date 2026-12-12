@@ -41,7 +41,7 @@ export function createServer(cfg: AppConfig): McpServer {
 
   const server = new McpServer({
     name: "cloudreve-mcp",
-    version: "1.0.0",
+    version: "1.0.1",
   });
 
   // ----- Auth -----

@@ -1,0 +1,32 @@
+name: Smoke published package
+
+# Regression check: spawn the *published* package by its registry name
+# (`npx -y cloudreve-mcp@latest`) from a clean npm cache and assert MCP
+# initialize + tools/list succeed. This catches a future npm default change
+# (e.g. allow-git) or a broken published tarball.
+#
+# Note: this fails until the first successful publish to npm, and then
+# passes. It runs weekly and on manual dispatch.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-published:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: https://registry.npmjs.org
+
+      - name: Smoke `npx -y cloudreve-mcp@latest` from a clean cache
+        env:
+          npm_config_cache: ${{ runner.temp }}/npx-clean-cache
+        run: node scripts/smoke.mjs --spec cloudreve-mcp@latest

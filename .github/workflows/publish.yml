@@ -1,0 +1,73 @@
+name: Publish to npm
+
+# Publish flow:
+#   1. Bump "version" in package.json (and serverInfo version in src/tools/register.ts).
+#   2. Commit, then tag:  git tag v<version> && git push origin v<version>
+#   3. This workflow verifies, smoke-tests the packed tarball via npx from a
+#      clean cache, then publishes with provenance.
+#
+# Required repository secret (never commit it):
+#   NPM_TOKEN — an npm "Automation" access token (bypasses 2FA) with publish
+#   rights for the `cloudreve-mcp` package, stored in
+#   GitHub repo Settings -> Secrets and variables -> Actions -> New repository secret.
+# Provenance publishing only works from a public GitHub repo with id-token: write.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write # required for --provenance
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - name: Tag must match package.json version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package.json version $PKG_VERSION" >&2
+            exit 1
+          fi
+          echo "Publishing cloudreve-mcp@$PKG_VERSION"
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify dist is in the tarball
+        run: |
+          npm pack --dry-run 2>&1 | tee pack-dry-run.log
+          grep -q "dist/index.js" pack-dry-run.log
+
+      - name: Pack tarball and smoke-test it via npx from a clean cache
+        env:
+          npm_config_cache: ${{ runner.temp }}/npx-clean-cache
+        run: |
+          TARBALL="$(npm pack --silent | tail -n 1)"
+          echo "Packed $TARBALL"
+          node scripts/smoke.mjs --tarball "./$TARBALL"
+
+      - name: Publish to npm (with provenance)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public

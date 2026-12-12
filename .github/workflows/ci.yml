@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Smoke local build (initialize + tools/list)
+        run: npm run smoke
+
+      - name: Verify dist is in the tarball
+        run: |
+          npm pack --dry-run 2>&1 | tee pack-dry-run.log
+          grep -q "dist/index.js" pack-dry-run.log
+          grep -q "dist/tools/register.js" pack-dry-run.log
+
+      - name: Build-only deps must not be runtime dependencies
+        run: |
+          node -e "
+            const p = require('./package.json');
+            for (const name of ['typescript', '@types/node']) {
+              if (p.dependencies && name in p.dependencies) {
+                console.error(name + ' must be a devDependency, not a runtime dependency');
+                process.exit(1);
+              }
+            }
+            if (!p.bin || !Object.values(p.bin).includes('dist/index.js')) {
+              console.error('bin must point at dist/index.js');
+              process.exit(1);
+            }
+            console.log('package.json publishing audit ok');
+          "

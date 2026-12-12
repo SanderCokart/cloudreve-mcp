@@ -2,7 +2,7 @@
 
 Standalone [Model Context Protocol](https://modelcontextprotocol.io) server for [Cloudreve](https://cloudreve.org) **v4**. It authenticates with a registered **OAuth application** (authorization code + PKCE), then exposes file and local-cache tools over **stdio** for Cursor and other MCP clients.
 
-Not published on npm — run it with `npx` from GitHub (`github:SanderCokart/cloudreve-mcp`).
+Published on npm as [`cloudreve-mcp`](https://www.npmjs.com/package/cloudreve-mcp) — run it with `npx -y cloudreve-mcp` (see [Cursor MCP setup](#cursor-mcp-setup)).
 
 ## Features
 
@@ -43,7 +43,7 @@ Add to `~/.cursor/mcp.json` (Windows: `%USERPROFILE%\.cursor\mcp.json`):
       "command": "npx",
       "args": [
         "-y",
-        "github:SanderCokart/cloudreve-mcp"
+        "cloudreve-mcp"
       ],
       "env": {
         "CLOUDREVE_BASE_URL": "https://cloud.example.com",
@@ -64,12 +64,20 @@ Reload MCP servers / restart Cursor, then call the **`authorize`** tool once. A 
 ### Run from the terminal
 
 ```bash
-npx -y github:SanderCokart/cloudreve-mcp
+npx -y cloudreve-mcp
 ```
 
 Set the same environment variables as in the Cursor `env` block before running.
 
-> Prefer `github:SanderCokart/cloudreve-mcp` over the GitHub `.tar.gz` archive URL. The archive install skips the package build on some platforms (notably Windows), so the `cloudreve-mcp` binary is missing.
+### Fallback: run from GitHub (unreleased / pre-publish builds)
+
+Current npm (12.x) defaults `allow-git=none` and refuses git-sourced packages, so the plain `npx -y github:SanderCokart/cloudreve-mcp` fails with `EALLOWGIT`. The working git form requires an explicit value — bare `--allow-git` would swallow `-y` as its value, so `=all` is required:
+
+```bash
+npx --allow-git=all -y github:SanderCokart/cloudreve-mcp
+```
+
+Prefer the npm package above for normal use. Do not use the GitHub `.tar.gz` archive URL: the archive install skips the package build on some platforms (notably Windows), so the `cloudreve-mcp` binary is missing.
 
 ## Environment
 
@@ -141,7 +149,24 @@ Copy `.env.example` for a local checklist of variables (do not commit a filled `
 npm run typecheck
 npm test
 npm run dev
+npm run smoke            # spawn local dist/index.js, assert initialize + tools/list
+npm run smoke:published  # spawn `npx -y cloudreve-mcp@latest` (use a clean npm cache to prove it cold)
 ```
+
+For a clean-cache smoke test of the published name:
+
+```bash
+npm_config_cache="$(mktemp -d)" node scripts/smoke.mjs --spec cloudreve-mcp@latest
+```
+
+## Publishing (maintainers)
+
+Releases publish the unscoped npm package `cloudreve-mcp` (prebuilt `dist/` ships in the tarball; `typescript`/`@types/node` are dev-only so registry installs never need to build):
+
+1. Bump `version` in `package.json` and the `serverInfo` version in `src/tools/register.ts` to the same value.
+2. Commit, then tag and push: `git tag v<version> && git push origin v<version>`.
+3. The [publish workflow](.github/workflows/publish.yml) verifies the tag matches `package.json`, runs typecheck/tests, smoke-tests the packed tarball via `npx` from a clean cache, then runs `npm publish --provenance --access public`.
+4. One-time setup: create an npm **Automation** access token and add it as the `NPM_TOKEN` repository secret in GitHub (Settings → Secrets and variables → Actions). Never commit the token. The [smoke-published workflow](.github/workflows/smoke-published.yml) (weekly) re-runs the clean-cache `npx -y cloudreve-mcp@latest` check so a future npm default change is caught.
 
 ## License
 

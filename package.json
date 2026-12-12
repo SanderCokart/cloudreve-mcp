@@ -1,6 +1,6 @@
 {
   "name": "cloudreve-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Cloudreve v4 MCP server with OAuth for Cursor",
   "type": "module",
   "main": "dist/index.js",
@@ -9,20 +9,24 @@
   },
   "files": [
     "dist",
-    "src",
-    "tsconfig.json",
     "README.md",
-    "LICENSE",
-    "package.json"
+    "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "prepare": "npm run build",
+    "prepublishOnly": "npm run build && npm test",
+    "prepack": "npm run build",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "smoke": "node scripts/smoke.mjs",
+    "smoke:published": "node scripts/smoke.mjs --spec cloudreve-mcp@latest"
   },
   "keywords": [
     "mcp",
@@ -44,12 +48,12 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.25.1",
-    "@types/node": "^24.3.0",
-    "typescript": "^5.9.2",
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@types/node": "^24.3.0",
     "tsx": "^4.20.5",
+    "typescript": "^5.9.2",
     "vitest": "^3.2.4"
   }
 }
