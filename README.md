@@ -1,14 +1,14 @@
 # Cloudreve v4 MCP
 
-Standalone [Model Context Protocol](https://modelcontextprotocol.io) server for [Cloudreve](https://cloudreve.org) **v4**. It authenticates with a registered **OAuth application** (authorization code + PKCE), then exposes file and local-cache tools over **stdio** for Cursor and other MCP clients.
+Standalone [Model Context Protocol](https://modelcontextprotocol.io) server for [Cloudreve](https://cloudreve.org) **v4**. It authenticates with a registered **OAuth application** (authorization code + PKCE), then exposes a slim core toolset plus the full API via code mode over **stdio** for Cursor and other MCP clients.
 
 Published on npm as [`cloudreve-mcp`](https://www.npmjs.com/package/cloudreve-mcp) — run it with `npx -y cloudreve-mcp` (see [Cursor MCP setup](#cursor-mcp-setup)).
 
 ## Features
 
-- OAuth authorize / status / logout with secure local token storage
-- File tools: list, resolve id, properties, download URL, download, upload, create directory, rename, move, copy, delete, source URL, share URL
-- Local cache helpers: list, write text, presign, download-to-cache, upload-from-cache
+- OAuth authorize / status / logout (server-side revoke) with secure local token storage
+- Core file tools: list, search, properties, account/quota, download URL, download, upload, write text file, create directory, rename, move, copy, delete, list trash, restore, source URL, share URL
+- Full remaining API via **code mode**: `cloudreve_search` + `cloudreve_execute` (`cr.*` helpers for shares lifecycle, workflow/tasks, remote download, archives, metadata, permissions, pins, versions, WebDAV accounts, cache helpers, and more, plus a raw `api()` escape hatch) — see [Token efficiency](#token-efficiency-code-mode)
 - Cloudreve v4 File URIs (`cloudreve://my/...`) with friendly `/path` inputs
 
 ## Prerequisites
@@ -95,6 +95,8 @@ Prefer the npm package above for normal use. Do not use the GitHub `.tar.gz` arc
 | `CLOUDREVE_DOWNLOAD_ROOT` | No | Local download root |
 | `CLOUDREVE_CACHE_ROOT` | No | Local cache root |
 | `CLOUDREVE_TOKEN_STORE` | No | Path to tokens JSON (mode 0600) |
+| `CLOUDREVE_ALLOW_ADMIN` | No | Set `1` to enable `/api/v4/admin/*` operations in code mode (default off) |
+| `CLOUDREVE_DISABLE_EXECUTE` | No | Set `1` to remove the `cloudreve_search`/`cloudreve_execute` tools entirely (core tools only) |
 
 Tokens are stored under the platform config dir by default:
 
@@ -135,13 +137,25 @@ For local Cursor config, point `command` at `node` and `args` at the built `dist
 
 Copy `.env.example` for a local checklist of variables (do not commit a filled `.env`).
 
+## Token efficiency (code mode)
+
+Every registered MCP tool's schema is loaded into the model's context on every turn, so this server deliberately registers only a **slim core set** (22 tools, ~1.8k tokens measured) with short descriptions. The rest of the Cloudreve API — 75+ operations — lives server-side in an operation catalog (`src/api/operations.ts`) behind two tools, following the [Anthropic code-execution](https://www.anthropic.com/research/code-execution-with-mcp) / [Cloudflare Code Mode](https://blog.cloudflare.com/code-mode-mcp/) pattern:
+
+- `cloudreve_search({query})` — keyword-searches the catalog and returns matching `cr.*` signatures on demand. Nothing is paid upfront.
+- `cloudreve_execute({code})` — runs JavaScript server-side against `cr.*` helpers (e.g. `await cr.searchFiles({name: "report"})`, `await cr.createArchive({...})`), looping/filtering in the server process so only `console.log` output and the return value enter the model's context. `cr.help()` lists operations from inside code. A raw `api(method, path, {query, body})` escape hatch covers any endpoint without a helper; `/admin/*` paths require `CLOUDREVE_ALLOW_ADMIN=1`.
+
+Trade-off, per published benchmarks: code mode wins when a task batches several calls or large results; single simple calls are cheaper as direct core tools — which is why everyday file operations stay core and the long tail goes through execute. The sandbox withholds `process`/`require`/`fetch`, caps/​times out executions, and can be removed with `CLOUDREVE_DISABLE_EXECUTE=1`, but model-written code should still be treated as trusted local code (this server already runs with your OAuth token on your machine).
+
+> **Migration from ≤1.0.x:** the standalone `get_file_id`, `cache_*` (list/write-text/presign/download-to-cache/upload-from-cache), and `to_file_uri` tools were folded into code mode (`cr.getFileId`, `cr.cacheList`, `cr.cacheWriteText`, `cr.cachePresign`, `cr.downloadToCache`, `cr.uploadFromCache`) to keep the upfront schema small.
+
 ## Tool notes
 
-- Paths may be `/docs/a.md` or full `cloudreve://my/docs/a.md`
+- Paths may be `/docs/a.md` or full `cloudreve://my/docs/a.md` (`cloudreve://trash/...` works for `list_files`)
 - `upload_file.remote_path` must include the **filename**
 - `download_file.local_path` is **relative** to `CLOUDREVE_DOWNLOAD_ROOT` and cannot escape it
-- Upload supports **local** / **relay** policies fully; OneDrive and generic pre-signed chunk uploads are best-effort
-- Cache tools operate only under `CLOUDREVE_CACHE_ROOT`
+- Upload supports **local** / **relay** policies fully (streaming chunks); OneDrive complete callbacks are wired, generic pre-signed object-storage completion is best-effort
+- Cache helpers (`cr.cache*` in code mode) operate only under `CLOUDREVE_CACHE_ROOT`
+- Compatibility (verified live against Cloudreve **4.15.0 community**): a few newer-server operations (`listStoragePolicies`, `listNodes`, `mountStoragePolicy`, `listActivities`, `relocatePolicy`) return 404 there, and file-permission endpoints are Pro-only. Everything else above was exercised end-to-end (files, search, trash/restore, shares, archives, tasks, remote download, DAV accounts, metadata, pins, cache) inside a disposable test folder.
 
 ## Development
 

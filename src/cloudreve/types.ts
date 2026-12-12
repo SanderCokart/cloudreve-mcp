@@ -17,6 +17,8 @@ export interface FileResponse {
   shared?: boolean;
   capability?: string;
   owned?: boolean;
+  metadata?: Record<string, string>;
+  primary_entity?: string;
   extended_info?: Record<string, unknown>;
 }
 

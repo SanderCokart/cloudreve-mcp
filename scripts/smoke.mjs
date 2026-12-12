@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXPECTED_SERVER_NAME = "cloudreve-mcp";
-const EXPECTED_TOOLS = ["authorize", "list_files"];
+const EXPECTED_TOOLS = ["authorize", "list_files", "cloudreve_execute", "cloudreve_search", "search_files"];
 
 function parseArgs(argv) {
   const out = { mode: "local", spec: null, tarball: null, timeoutMs: 120_000 };

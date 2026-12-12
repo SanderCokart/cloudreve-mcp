@@ -1,20 +1,28 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import fs from "node:fs";
 import type { AppConfig } from "../config.js";
 import { AuthManager, runAuthorizationFlow } from "../oauth/flow.js";
 import { CloudreveClient, CloudreveApiError } from "../cloudreve/client.js";
 import { CacheStore, resolveUnderRoot } from "../cache/store.js";
-import { toFileUri, uriToPath } from "../cloudreve/uri.js";
-import path from "node:path";
-import fs from "node:fs";
+import { toFileUri } from "../cloudreve/uri.js";
+import { formatCatalog, searchOperations, type OpCtx } from "../api/operations.js";
+import { allowAdminFromEnv, executeCode, executeDisabledFromEnv } from "./execute.js";
 
+/**
+ * Slim core toolset — deliberately small schemas, because every registered
+ * tool's definition is paid in context tokens on every model turn.
+ * The full API surface (shares lifecycle, workflow/tasks, DAV, metadata,
+ * permissions, cache helpers, admin, raw REST) lives behind
+ * `cloudreve_search` + `cloudreve_execute` (cr.*) instead of ~70 tool
+ * schemas. See README "Token efficiency".
+ */
 function ok(data: unknown) {
   return {
     content: [
       {
         type: "text" as const,
-        text:
-          typeof data === "string" ? data : JSON.stringify(data, null, 2),
+        text: typeof data === "string" ? data : JSON.stringify(data, null, 2),
       },
     ],
   };
@@ -33,460 +41,238 @@ function fail(err: unknown) {
   };
 }
 
+async function attempt(fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    return await fn();
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 export function createServer(cfg: AppConfig): McpServer {
   const auth = new AuthManager(cfg);
   const client = new CloudreveClient(cfg, auth);
   const cache = new CacheStore(cfg.cacheRoot);
   fs.mkdirSync(cfg.downloadRoot, { recursive: true });
+  const ctx: OpCtx = { client, cache, cfg };
+  const allowAdmin = allowAdminFromEnv();
+  const executeEnabled = !executeDisabledFromEnv();
 
   const server = new McpServer({
     name: "cloudreve-mcp",
-    version: "1.0.1",
+    version: "1.1.0",
   });
 
-  // ----- Auth -----
-  server.tool(
-    "authorize",
-    "Start Cloudreve v4 OAuth (authorization code + PKCE). Opens a browser and waits for the local callback. Requires CLOUDREVE_CLIENT_ID and CLOUDREVE_CLIENT_SECRET.",
-    {
-      open_browser: z
-        .boolean()
-        .optional()
-        .describe("Open the system browser (default true)"),
-      timeout_ms: z
-        .number()
-        .int()
-        .positive()
-        .optional()
-        .describe("How long to wait for the OAuth callback (default 300000)"),
-    },
-    async (args) => {
+  server.tool("authorize", "OAuth authorize (PKCE); stores tokens locally", {
+    open_browser: z.boolean().optional(),
+    timeout_ms: z.number().int().positive().optional(),
+  }, async (args) => {
+    try {
+      const { tokens } = await runAuthorizationFlow(cfg, {
+        open: args.open_browser ?? true,
+        timeoutMs: args.timeout_ms ?? 300_000,
+      });
+      return ok({ status: "authorized", access_expires_at: tokens.access_expires_at, has_refresh_token: Boolean(tokens.refresh_token) });
+    } catch (e) { return fail(e); }
+  });
+
+  server.tool("auth_status", "Local token status", {}, async () => ok(auth.status()));
+
+  server.tool("logout", "Revoke session server-side, then clear local tokens", {}, async () => {
+    let serverRevoked = false;
+    try { await client.signOut(); serverRevoked = true; } catch { /* token may already be invalid */ }
+    auth.logout();
+    return ok({ status: "logged_out", server_revoked: serverRevoked });
+  });
+
+  server.tool("get_account", "Profile + storage quota + auth status", {}, async () =>
+    ok({
+      auth: auth.status(),
+      profile: await attempt(() => client.userInfo()),
+      capacity: await attempt(() => client.storageCapacity()),
+    }),
+  );
+
+  server.tool("list_files", "List folder", {
+    path: z.string().optional(),
+    page: z.number().int().min(0).optional(),
+    page_size: z.number().int().min(1).max(500).optional(),
+    order_by: z.string().optional(),
+  }, async (args) => {
+    try { return ok(await client.list(args.path || "/", args.page ?? 0, args.page_size ?? 50, { orderBy: args.order_by })); }
+    catch (e) { return fail(e); }
+  });
+
+  server.tool("search_files", "Search by name/size/date/type/category", {
+    query: z.string().optional(),
+    path: z.string().optional(),
+    type: z.enum(["file", "folder"]).optional(),
+    category: z.enum(["image", "video", "audio", "document"]).optional(),
+    min_size: z.number().int().min(0).optional(),
+    max_size: z.number().int().min(0).optional(),
+    page: z.number().int().min(0).optional(),
+    page_size: z.number().int().min(1).max(500).optional(),
+  }, async (args) => {
+    try {
+      return ok(await client.searchFiles({
+        path: args.path, name: args.query, type: args.type, category: args.category,
+        sizeGte: args.min_size, sizeLte: args.max_size,
+        page: args.page ?? 0, pageSize: args.page_size ?? 50,
+      }));
+    } catch (e) { return fail(e); }
+  });
+
+  server.tool("get_file_properties", "Info by path or file_id", {
+    path: z.string().optional(),
+    file_id: z.string().optional(),
+    extended: z.boolean().optional(),
+  }, async (args) => {
+    try {
+      if (!args.path && !args.file_id) throw new Error("Provide path or file_id");
+      return ok(await client.getInfo({ uri: args.path ? toFileUri(args.path) : undefined, id: args.file_id, extended: args.extended ?? true }));
+    } catch (e) { return fail(e); }
+  });
+
+  server.tool("create_directory", "Create folder", {
+    path: z.string(),
+  }, async (args) => {
+    try { return ok(await client.createDirectory(args.path)); } catch (e) { return fail(e); }
+  });
+
+  server.tool("write_file", "Write text file (create/replace)", {
+    path: z.string(),
+    text: z.string(),
+  }, async (args) => {
+    try { await client.uploadContent(args.path, args.text); return ok({ status: "written", path: args.path }); }
+    catch (e) { return fail(e); }
+  });
+
+  server.tool("upload_file", "Upload local file; remote_path includes filename", {
+    remote_path: z.string(),
+    local_path: z.string(),
+  }, async (args) => {
+    try { await client.upload(args.remote_path, args.local_path); return ok({ status: "uploaded", remote_path: args.remote_path }); }
+    catch (e) { return fail(e); }
+  });
+
+  server.tool("download_file", "Download into download root", {
+    path: z.string(),
+    local_path: z.string().optional(),
+  }, async (args) => {
+    try {
+      const name = await client.resolveRemoteFileName(args.path);
+      const dest = resolveUnderRoot(cfg.downloadRoot, args.local_path || "", name);
+      await client.downloadToFile(args.path, dest);
+      return ok({ saved_to: dest, download_root: cfg.downloadRoot });
+    } catch (e) { return fail(e); }
+  });
+
+  server.tool("get_download_url", "Temporary download URL", {
+    path: z.string(),
+  }, async (args) => {
+    try { return ok({ url: await client.getDownloadUrl(args.path) }); } catch (e) { return fail(e); }
+  });
+
+  server.tool("rename_file", "Rename file/folder", {
+    path: z.string(),
+    new_name: z.string(),
+  }, async (args) => {
+    try { return ok(await client.rename(args.path, args.new_name)); } catch (e) { return fail(e); }
+  });
+
+  server.tool("move_file", "Move into folder", {
+    path: z.string(),
+    destination_path: z.string(),
+  }, async (args) => {
+    try { await client.move(args.path, args.destination_path); return ok({ status: "moved" }); }
+    catch (e) { return fail(e); }
+  });
+
+  server.tool("copy_file", "Copy into folder", {
+    path: z.string(),
+    destination_path: z.string(),
+  }, async (args) => {
+    try { await client.copy(args.path, args.destination_path); return ok({ status: "copied" }); }
+    catch (e) { return fail(e); }
+  });
+
+  server.tool("delete_file", "Delete (soft to trash by default)", {
+    path: z.string(),
+    skip_soft_delete: z.boolean().optional(),
+    unlink: z.boolean().optional(),
+  }, async (args) => {
+    try {
+      await client.delete(args.path, { skipSoftDelete: args.skip_soft_delete ?? false, unlink: args.unlink ?? false });
+      return ok({ status: "deleted" });
+    } catch (e) { return fail(e); }
+  });
+
+  server.tool("list_trash", "List trash bin", {
+    page: z.number().int().min(0).optional(),
+    page_size: z.number().int().min(1).max(500).optional(),
+  }, async (args) => {
+    try { return ok(await client.listTrash(args.page ?? 0, args.page_size ?? 50)); }
+    catch (e) { return fail(e); }
+  });
+
+  server.tool("restore_file", "Restore trash items by name/id/path/URI", {
+    items: z.array(z.string()).min(1),
+  }, async (args) => {
+    try { return ok(await client.restoreFromTrash(args.items)); } catch (e) { return fail(e); }
+  });
+
+  server.tool("get_share_url", "Create share link", {
+    path: z.string(),
+    password: z.string().optional(),
+    expire: z.number().int().min(0).optional(),
+    downloads: z.number().int().min(0).optional(),
+  }, async (args) => {
+    try {
+      return ok(await client.getShareUrl(args.path, {
+        password: args.password, expire: args.expire, downloads: args.downloads,
+        is_private: Boolean(args.password), share_view: true,
+      }));
+    } catch (e) { return fail(e); }
+  });
+
+  server.tool("get_source_url", "Create direct link, return URL", {
+    path: z.string(),
+  }, async (args) => {
+    try { return ok({ url: await client.getSourceUrl(args.path) }); } catch (e) { return fail(e); }
+  });
+
+  if (executeEnabled) {
+    server.tool("cloudreve_search", "Search full API catalog (cr.* ops for cloudreve_execute)", {
+      query: z.string(),
+    }, async (args) => {
       try {
-        const { authorizeUrl, tokens } = await runAuthorizationFlow(cfg, {
-          open: args.open_browser ?? true,
-          timeoutMs: args.timeout_ms,
-        });
-        return ok({
-          status: "authorized",
-          authorize_url: authorizeUrl,
-          access_expires_at: tokens.access_expires_at,
-          has_refresh_token: Boolean(tokens.refresh_token),
-          token_store: cfg.tokenStorePath,
-          hint: "If the browser did not open, visit authorize_url manually while this tool is waiting.",
-        });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
+        const ops = searchOperations(args.query, allowAdmin);
+        if (ops.length === 0) return ok(`No operations match "${args.query}". Try broader keywords, or cr.help() in execute.`);
+        return ok(formatCatalog(ops));
+      } catch (e) { return fail(e); }
+    });
 
-  server.tool(
-    "auth_status",
-    "Show whether this MCP has a valid Cloudreve OAuth token stored locally.",
-    {},
-    async () => ok(auth.status()),
-  );
-
-  server.tool(
-    "logout",
-    "Clear locally stored Cloudreve OAuth tokens.",
-    {},
-    async () => {
-      auth.logout();
-      return ok({ status: "logged_out", token_store: cfg.tokenStorePath });
-    },
-  );
-
-  // ----- Files -----
-  server.tool(
-    "list_files",
-    "List files and folders under a Cloudreve path or File URI (default /).",
-    {
-      path: z
-        .string()
-        .optional()
-        .describe("Remote path like /docs or File URI cloudreve://my/docs"),
-      page: z.number().int().min(0).optional(),
-      page_size: z.number().int().min(1).max(500).optional(),
-    },
-    async (args) => {
-      try {
-        const data = await client.list(args.path || "/", args.page ?? 0, args.page_size ?? 50);
-        return ok(data);
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "get_file_id",
-    "Resolve a remote path to its Cloudreve file/folder id.",
-    {
-      path: z.string().describe("Remote path or File URI"),
-    },
-    async (args) => {
-      try {
-        return ok(await client.getId(args.path));
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "get_file_properties",
-    "Get file/folder properties by path, File URI, or id.",
-    {
-      path: z.string().optional().describe("Remote path or File URI"),
-      file_id: z.string().optional().describe("Cloudreve file id"),
-      extended: z.boolean().optional(),
-    },
-    async (args) => {
-      try {
-        if (!args.path && !args.file_id) {
-          throw new Error("Provide path or file_id");
-        }
-        const info = await client.getInfo({
-          uri: args.path ? toFileUri(args.path) : undefined,
-          id: args.file_id,
-          extended: args.extended ?? true,
-        });
-        return ok(info);
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "get_download_url",
-    "Get a temporary download URL for a remote file.",
-    {
-      path: z.string().describe("Remote file path or File URI"),
-    },
-    async (args) => {
-      try {
-        const url = await client.getDownloadUrl(args.path);
-        return ok({ url });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "download_file",
-    "Download a remote file into the configured download root (default local app data). local_path is relative to that root.",
-    {
-      path: z.string().describe("Remote file path or File URI"),
-      local_path: z
-        .string()
-        .optional()
-        .describe(
-          "Relative path under download_root. Empty or directory-like values keep the remote filename.",
-        ),
-    },
-    async (args) => {
-      try {
-        const remoteName = await client.resolveRemoteFileName(args.path);
-        const dest = resolveUnderRoot(
-          cfg.downloadRoot,
-          args.local_path || "",
-          remoteName,
-        );
-        await client.downloadToFile(args.path, dest);
-        return ok({ saved_to: dest, download_root: cfg.downloadRoot });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "create_directory",
-    "Create a remote directory.",
-    {
-      path: z.string().describe("Remote directory path, e.g. /docs/2025"),
-    },
-    async (args) => {
-      try {
-        const created = await client.createDirectory(args.path);
-        return ok({ status: "created", file: created });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "rename_file",
-    "Rename a remote file or directory.",
-    {
-      path: z.string().describe("Remote path or File URI"),
-      new_name: z.string().describe("New basename"),
-    },
-    async (args) => {
-      try {
-        const file = await client.rename(args.path, args.new_name);
-        return ok({ status: "renamed", file });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "move_file",
-    "Move a remote file/folder into a destination directory.",
-    {
-      source_path: z.string(),
-      destination_path: z.string().describe("Destination directory path"),
-    },
-    async (args) => {
-      try {
-        await client.move(args.source_path, args.destination_path);
-        return ok({ status: "moved" });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "copy_file",
-    "Copy a remote file/folder into a destination directory.",
-    {
-      source_path: z.string(),
-      destination_path: z.string().describe("Destination directory path"),
-    },
-    async (args) => {
-      try {
-        await client.copy(args.source_path, args.destination_path);
-        return ok({ status: "copied" });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "delete_file",
-    "Delete remote files/folders (soft-delete to trash by default).",
-    {
-      path: z.string().describe("Remote path or File URI"),
-      skip_soft_delete: z
-        .boolean()
-        .optional()
-        .describe("If true, permanently delete instead of moving to trash"),
-      unlink: z.boolean().optional(),
-    },
-    async (args) => {
-      try {
-        await client.delete(args.path, {
-          skipSoftDelete: args.skip_soft_delete,
-          unlink: args.unlink,
-        });
-        return ok({ status: "deleted" });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "upload_file",
-    "Upload a local file to Cloudreve. remote_path must include the filename (e.g. /docs/report.pdf).",
-    {
-      remote_path: z
-        .string()
-        .describe("Remote path including filename, e.g. /docs/report.pdf"),
-      local_path: z
-        .string()
-        .describe("Absolute local filesystem path to the file to upload"),
-    },
-    async (args) => {
-      try {
-        await client.upload(args.remote_path, args.local_path);
-        return ok({ status: "uploaded", remote_path: args.remote_path });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "get_source_url",
-    "Create/get a permanent-ish direct (source) link for a file.",
-    {
-      path: z.string().describe("Remote file path or File URI"),
-    },
-    async (args) => {
-      try {
-        const url = await client.getSourceUrl(args.path);
-        return ok({ url });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "get_share_url",
-    "Create a share link for a file or folder.",
-    {
-      path: z.string().describe("Remote path or File URI"),
-      is_dir: z.boolean().optional().describe("Hint only; Cloudreve v4 uses the URI type"),
-      preview: z.boolean().optional(),
-      downloads: z.number().int().optional(),
-      expire: z.number().int().optional().describe("Expire in seconds"),
-      password: z.string().optional(),
-    },
-    async (args) => {
-      try {
-        const share = await client.getShareUrl(args.path, {
-          downloads: args.downloads,
-          expire: args.expire,
-          password: args.password,
-          share_view: args.preview ?? true,
-        });
-        return ok(share);
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  // ----- Cache -----
-  server.tool(
-    "cache_list",
-    "List files in the local MCP cache directory.",
-    {
-      dir: z.string().optional().describe("Relative subdirectory under cache root"),
-    },
-    async (args) => {
-      try {
-        return ok({
-          cache_root: cfg.cacheRoot,
-          entries: cache.list(args.dir || ""),
-        });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "cache_write_text",
-    "Write a text file into the local MCP cache.",
-    {
-      path: z.string().describe("Relative cache path, e.g. tmp/note.txt"),
-      text: z.string(),
-    },
-    async (args) => {
-      try {
-        const abs = cache.writeText(args.path, args.text);
-        return ok({ saved_to: abs, relative: args.path });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "cache_presign_url",
-    "Create a short-lived signed local_uri for a cache file (HMAC). Useful for verifying cache access.",
-    {
-      path: z.string().describe("Relative cache path"),
-      expire_seconds: z.number().int().positive().optional(),
-    },
-    async (args) => {
-      try {
-        return ok(cache.presign(args.path, args.expire_seconds ?? 600));
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "cloudreve_download_to_cache",
-    "Download a Cloudreve file into the local MCP cache.",
-    {
-      path: z.string().describe("Remote file path or File URI"),
-      cache_path: z
-        .string()
-        .optional()
-        .describe("Relative cache path; defaults to remote filename"),
-      presign: z.boolean().optional().describe("Also return a presigned local_uri"),
-    },
-    async (args) => {
-      try {
-        const remoteName = await client.resolveRemoteFileName(args.path);
-        const rel =
-          args.cache_path && args.cache_path.length > 0
-            ? args.cache_path
-            : remoteName;
-        const abs = cache.resolve(rel);
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        await client.downloadToFile(args.path, abs);
-        const result: Record<string, unknown> = {
-          saved_to: abs,
-          cache_path: rel,
-          remote_path: args.path,
-          remote_uri: toFileUri(args.path),
-        };
-        if (args.presign ?? true) {
-          result.presign = cache.presign(rel);
-        }
-        return ok(result);
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  server.tool(
-    "cloudreve_upload_from_cache",
-    "Upload a file from the local MCP cache to Cloudreve.",
-    {
-      cache_path: z.string().describe("Relative cache path"),
-      remote_path: z
-        .string()
-        .describe("Remote path including filename, e.g. /docs/report.pdf"),
-    },
-    async (args) => {
-      try {
-        const abs = cache.resolve(args.cache_path);
-        if (!fs.existsSync(abs)) {
-          throw new Error(`Cache file not found: ${args.cache_path}`);
-        }
-        await client.upload(args.remote_path, abs);
-        return ok({
-          status: "uploaded",
-          cache_path: args.cache_path,
-          remote_path: args.remote_path,
-          remote_uri: toFileUri(args.remote_path),
-        });
-      } catch (e) {
-        return fail(e);
-      }
-    },
-  );
-
-  // Keep uri helper available for debugging
-  server.tool(
-    "to_file_uri",
-    "Convert a path to a Cloudreve File URI (cloudreve://my/...).",
-    {
-      path: z.string(),
-    },
-    async (args) =>
-      ok({
-        uri: toFileUri(args.path),
-        path: uriToPath(toFileUri(args.path)),
-      }),
-  );
+    server.tool(
+      "cloudreve_execute",
+      "Run JS async code with cr.* ops + api(method,path,{query,body}); cr.help() lists ops, only logs/result return",
+      {
+        code: z.string(),
+        timeout_ms: z.number().int().positive().optional(),
+      },
+      async (args) => {
+        try {
+          const { output, result } = await executeCode(args.code, ctx, {
+            allowAdmin,
+            timeoutMs: args.timeout_ms ?? 120_000,
+          });
+          const parts: string[] = [];
+          if (output) parts.push(`--- output ---\n${output}`);
+          if (result) parts.push(`--- result ---\n${result}`);
+          return ok(parts.length ? parts.join("\n") : "(no output)");
+        } catch (e) { return fail(e); }
+      },
+    );
+  }
 
   return server;
 }
